@@ -69,6 +69,13 @@ function getNeedleStringFormat(tags) {
 function getNeedlePresentation(tags, type) {
   const text = name => tags.find(tag => tag.name === name)?.text?.map(part => part.text).join("").trim();
   const presentation = {};
+  const info = text("info");
+  if (info) presentation.info = info;
+  if (tags.some(tag => tag.name === "deprecated")) presentation.deprecated = text("deprecated") ?? "";
+  for (const key of ["header", "section"]) {
+    const label = text(key);
+    if (label && !/[\r\n]/.test(label)) presentation[key] = label;
+  }
   if (/(?:^|\s\|\s)string(?:$|\s\|\s)/.test(type)) {
     const accept = text("accept");
     if (accept && accept.split(",").every(value => /^[\w.+-]+\/(?:[\w.+-]+|\*)$/.test(value.trim()))) presentation.accept = accept;
@@ -76,6 +83,8 @@ function getNeedlePresentation(tags, type) {
   if (/(?:^|\s\|\s)number(?:$|\s\|\s)/.test(type)) {
     const unit = text("unit");
     if (unit && unit.length <= 16 && !/[\r\n]/.test(unit)) presentation.unit = unit;
+    const numeric = value => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value ?? "") && Number.isFinite(Number(value))
+      ? Number(value) : undefined;
     const range = text("range")?.split(/\s+/);
     if (range?.length === 2) {
       const [min, max] = range.map(Number);
@@ -84,6 +93,14 @@ function getNeedlePresentation(tags, type) {
         presentation.max = max;
       }
     }
+    const min = numeric(text("min")) ?? presentation.min;
+    const max = numeric(text("max")) ?? presentation.max;
+    if (min === undefined || max === undefined || min < max) {
+      if (min !== undefined) presentation.min = min;
+      if (max !== undefined) presentation.max = max;
+    }
+    const step = numeric(text("step"));
+    if (step !== undefined && step > 0) presentation.step = step;
   }
   return presentation;
 }
@@ -355,12 +372,18 @@ function getNeedleConstructorTypeInfoForSingleType(ts2, checker, type) {
   if (!constructorType) return void 0;
   const signature = checker.getSignaturesOfType(constructorType, ts2.SignatureKind.Construct)[0];
   if (!signature) return void 0;
+  const symbol = type.getSymbol() ?? type.aliasSymbol;
+  const file = symbol?.valueDeclaration?.getSourceFile();
+  const moduleSymbol = file && checker.getSymbolAtLocation(file);
+  const exported = moduleSymbol && checker.getExportsOfModule(moduleSymbol).find(candidate =>
+    (candidate.flags & ts2.SymbolFlags.Alias ? checker.getAliasedSymbol(candidate) : candidate) === symbol);
   return {
     typeName,
+    ...(exported ? {source: {entryUrl: file.fileName, typeName: exported.getName()}} : {}),
     parameters: signature.parameters.map((symbol) => {
       const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
       const parameterType = declaration ? checker.getTypeOfSymbolAtLocation(symbol, declaration) : checker.getAnyType();
-      const optional = !!declaration && ts2.isParameter(declaration) && !!declaration.questionToken;
+      const optional = !!declaration && ts2.isParameter(declaration) && !!(declaration.questionToken || declaration.initializer);
       return {
         name: symbol.getName(),
         type: checker.typeToString(optional ? getNeedleNonNullishType(ts2, parameterType) : parameterType),

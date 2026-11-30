@@ -5,6 +5,36 @@ import { transform } from 'esbuild';
 import ts from 'typescript';
 import { resolveNeedlePropertyTypeInfo } from '../src/lsp/typescript/propertyTypeInfo.js';
 
+test('Inspector tags apply only to the annotated member and accept finite numeric literals', () => {
+    const source = `class Settings {
+        /** @header Motion
+         * @section Movement
+         * @info Use **small** increments.
+         * @deprecated Use acceleration instead.
+         * @min -2
+         * @max 1e1
+         * @step .25
+         */
+        speed!: number;
+        /** @max renderer.capabilities.maxSamples
+         * @step 0
+         */
+        samples!: number;
+    }`;
+    const file = '/inspector-tags.ts';
+    const options = {noLib: true, target: ts.ScriptTarget.ES2022};
+    const host = ts.createCompilerHost(options);
+    host.readFile = name => name === file ? source : undefined;
+    const program = ts.createProgram([file], options, host);
+    const query = name => resolveNeedlePropertyTypeInfo(ts, {getProgram: () => program}, file, source.indexOf(name + '!'), {propertyName: name});
+    const presentation = ({header, section, min, max, step}) => ({header, section, min, max, step});
+    assert.deepEqual(presentation(query('speed')), {header: 'Motion', section: 'Movement', min: -2, max: 10, step: 0.25});
+    assert.equal(query('speed').info, 'Use **small** increments.');
+    assert.equal(query('speed').deprecated, 'Use acceleration instead.');
+    assert.equal(query('samples').info, undefined);
+    assert.deepEqual(presentation(query('samples')), {header: undefined, section: undefined, min: undefined, max: undefined, step: undefined});
+});
+
 test('property queries retain presentation annotations on nested array members', () => {
     const source = `class Marker {
         /**
@@ -118,6 +148,21 @@ test('explicit worker creation does not fall back when the factory fails', async
     assert.throws(() => createTypeScriptWorker(url, () => { throw failure; }), error => error === failure);
 });
 
+
+test('constructor metadata identifies the declared module export and distinguishes required and default arguments', () => {
+    const file = '/settings.ts';
+    const source = `class Internal { constructor(public count: number, public label = 'test') {} }
+        export {Internal as Settings};
+        export class Host { settings!: Internal | null; }`;
+    const options = {strict: true, target: ts.ScriptTarget.ES2022};
+    const host = ts.createCompilerHost(options), read = host.readFile.bind(host);
+    host.readFile = name => name === file ? source : read(name);
+    const program = ts.createProgram([file], options, host);
+    const info = resolveNeedlePropertyTypeInfo(ts, {getProgram: () => program}, file, source.indexOf('settings!'), {propertyName: 'settings'});
+    const ctor = info.unionOptions.find(branch => branch.type === 'Internal').constructor;
+    assert.deepEqual(ctor.source, {entryUrl: file, typeName: 'Settings'});
+    assert.deepEqual(ctor.parameters.map(parameter => [parameter.name, parameter.optional]), [['count', false], ['label', true]]);
+});
 
 test('nested property queries retain enums, containers and constructible unions', () => {
     const source = `
