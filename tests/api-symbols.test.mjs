@@ -17,7 +17,7 @@ function query(symbol, limit = 20, options = {}) {
             /** Advance time. */
             update(delta: number): void {}
         }
-            /** A test camera. */ export class Base extends Parent { fov = 50; }`,
+            /** A test camera. @gizmo box space=local */ export class Base extends Parent { fov = 50; }`,
     };
     const service = ts.createLanguageService({
         getCompilationSettings: () => ({ strict: true, noLib: true, moduleResolution: ts.ModuleResolutionKind.Node10 }),
@@ -48,6 +48,12 @@ test('export pages advance without repeating the first page and can filter befor
     assert.deepEqual(filtered.exports,[{name:'Options'}]);
     assert.equal(filtered.total,1);
     assert.equal(filtered.truncated,false);
+});
+
+test('finds tagged exports by declaration, including re-exports', () => {
+    assert.deepEqual(query(undefined, 1, {tag: 'deprecated'}).exports, [{name: 'light'}]);
+    assert.deepEqual(query(undefined, 1, {tag: 'gizmo'}).exports, [{name: 'Camera'}]);
+    assert.deepEqual(query(undefined, 1, {tag: 'missing'}).exports, []);
 });
 
 test('member pages and filters retain exact symbol signatures', () => {

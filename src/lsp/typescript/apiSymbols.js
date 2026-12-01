@@ -21,8 +21,9 @@ export function queryApiSymbols(ts, service, uri, options = {}) {
         total: symbols.length, truncated: symbols.length > limit,
         ...(offset + limit < symbols.length ? { nextOffset: offset + limit } : {}),
     });
-    const matches = matching(exports);
-    if (!options.symbol) return { status: 'resolved', exports: names(matches), ...page(matches) };
+    const matches = matching(exports).filter(symbol =>
+        !options.tag || unalias(symbol).getJsDocTags(checker).some(tag => tag.name === options.tag));
+    if (!options.symbol) return { status: 'resolved', exports: names(matches), ...page(matches), ...(options.tag ? { tag: options.tag } : {}) };
     const parts = options.symbol.split('.');
     let symbol = exports.find(value => value.name === parts[0]);
     if (!symbol) return { status: 'not-found', symbol: options.symbol, exports: names(matches), ...page(matches) };
