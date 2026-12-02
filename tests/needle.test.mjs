@@ -5,6 +5,30 @@ import { transform } from 'esbuild';
 import ts from 'typescript';
 import { resolveNeedlePropertyTypeInfo } from '../src/lsp/typescript/propertyTypeInfo.js';
 
+test('property queries report literal field initializers without calling project code', () => {
+    const source = `enum Axis { Y = 2 }
+        class Settings {
+            speed = -5;
+            axis = Axis.Y;
+            title = 'sample';
+            options = {enabled: false, offsets: [0, 2]};
+            runtime = Math.random();
+            unknown!: number;
+        }`;
+    const file = '/defaults.ts', options = {noLib: true, target: ts.ScriptTarget.ES2022};
+    const host = ts.createCompilerHost(options);
+    host.readFile = name => name === file ? source : undefined;
+    const program = ts.createProgram([file], options, host);
+    const query = name => resolveNeedlePropertyTypeInfo(ts, {getProgram: () => program}, file,
+        source.indexOf(name), {propertyName: name})?.defaultValue;
+    assert.equal(query('speed'), '-5');
+    assert.equal(query('axis'), '2');
+    assert.equal(query('title'), '"sample"');
+    assert.deepEqual(JSON.parse(query('options')), {enabled: false, offsets: [0, 2]});
+    assert.equal(query('runtime'), undefined);
+    assert.equal(query('unknown'), undefined);
+});
+
 test('Inspector tags apply only to the annotated member and accept finite numeric literals', () => {
     const source = `class Settings {
         /** @header Motion

@@ -24,7 +24,7 @@ export function resolveNeedlePropertyTypeInfo(ts2, languageService, fileName, po
     readonly: declaration ? hasNeedleReadonlyModifier(ts2, declaration) : void 0,
     optional: !!declaration && "questionToken" in declaration && !!declaration.questionToken,
     description: symbol ? ts2.displayPartsToString(symbol.getDocumentationComment(checker)) || void 0 : void 0,
-    defaultValue: getNeedleDefaultValue(tags),
+    defaultValue: getNeedleDefaultValue(ts2, checker, declaration, tags),
     stringFormat: getNeedleStringFormat(tags),
     ...getNeedlePresentation(tags, typeText),
     sourceUrl: declaration?.getSourceFile().fileName,
@@ -104,10 +104,52 @@ function getNeedlePresentation(tags, type) {
   }
   return presentation;
 }
-function getNeedleDefaultValue(tags) {
+function getNeedleDefaultValue(ts, checker, declaration, tags) {
   const tag = tags.find((tag2) => tag2.name === "default" || tag2.name === "defaultValue");
   const text = tag?.text?.map((part) => part.text).join("").trim();
-  return text?.replace(/^`|`$/g, "") || void 0;
+  if (text) return text.replace(/^`|`$/g, "");
+  if (!declaration || !ts.isPropertyDeclaration(declaration) || !declaration.initializer) return;
+  const value = fieldLiteral(ts, checker, declaration.initializer);
+  if (value !== undefined) return JSON.stringify(value);
+}
+
+function fieldLiteral(ts, checker, node) {
+  if (ts.isStringLiteralLike(node)) return node.text;
+  if (ts.isNumericLiteral(node)) {
+    const number = Number(node.text);
+    return Number.isFinite(number) ? number : undefined;
+  }
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+  if (node.kind === ts.SyntaxKind.NullKeyword) return null;
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
+    return fieldLiteral(ts, checker, node.expression);
+  }
+  if (ts.isPrefixUnaryExpression(node) && ts.isNumericLiteral(node.operand)) {
+    const value = fieldLiteral(ts, checker, node.operand);
+    if (value !== undefined && node.operator === ts.SyntaxKind.MinusToken) return -value;
+    if (node.operator === ts.SyntaxKind.PlusToken) return value;
+  }
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+    const member = checker.getSymbolAtLocation(node.name ?? node.argumentExpression)?.valueDeclaration;
+    const value = member && ts.isEnumMember(member) ? checker.getConstantValue(member) : checker.getConstantValue(node);
+    return typeof value === "string" || Number.isFinite(value) ? value : undefined;
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    const values = node.elements.map(element => fieldLiteral(ts, checker, element));
+    if (!values.includes(undefined)) return values;
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    const record = Object.create(null);
+    for (const field of node.properties) {
+      if (!ts.isPropertyAssignment(field) || !(ts.isIdentifier(field.name) || ts.isStringLiteralLike(field.name)
+        || ts.isNumericLiteral(field.name)) || field.name.text === "__proto__") return;
+      const value = fieldLiteral(ts, checker, field.initializer);
+      if (value === undefined) return;
+      record[field.name.text] = value;
+    }
+    return record;
+  }
 }
 function getNeedleLiteralEnumOptions(ts2, checker, type, program, declaration) {
   if (type.isUnion() && type.types.some(part => (part.flags & (ts2.TypeFlags.String | ts2.TypeFlags.Number | ts2.TypeFlags.Object | ts2.TypeFlags.Any | ts2.TypeFlags.Unknown)) !== 0)) return void 0;
@@ -318,6 +360,7 @@ function getNeedleObjectMemberTypeInfo(ts2, checker, type, program, depth = 0, s
       readonly: hasNeedleReadonlyModifier(ts2, declaration),
       optional,
       omitWhenOptional: optional,
+      defaultValue: getNeedleDefaultValue(ts2, checker, declaration, tags),
       stringFormat: getNeedleStringFormat(tags),
       ...getNeedlePresentation(tags, typeText),
       description: ts2.displayPartsToString(symbol.getDocumentationComment(checker)) || void 0,
