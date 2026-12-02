@@ -516,7 +516,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
         }
       }
       // data used for resolving item details (see 'doResolveCompletionItem')
-      const data = { entryData: entry.data, context: { uri, offset } };
+      const data = { source: entry.source, entryData: entry.data, context: { uri, offset } };
       const tags: lst.CompletionItemTag[] = [];
       if (entry.kindModifiers?.includes("deprecated")) {
         tags.push(CompletionItemTag.Deprecated);
@@ -546,7 +546,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     if (!document) {
       return null;
     }
-    const details = this.#getCompletionEntryDetails(uri, offset, item.label, item.data.entryData);
+    const details = this.#getCompletionEntryDetails(uri, offset, item.label, item.data.entryData, item.data.source);
     if (!details) {
       return null;
     }
@@ -1033,35 +1033,36 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
 
   // #region private methods
 
+  #completionPreferences(): ts.UserPreferences {
+    return {
+      quotePreference: this.#formatOptions?.quotePreference,
+      allowRenameOfImportPath: true,
+      importModuleSpecifierEnding: "js",
+      importModuleSpecifierPreference: "shortest",
+      includeCompletionsForModuleExports: true,
+      includeCompletionsForImportStatements: true,
+      includePackageJsonAutoImports: "off",
+      organizeImportsIgnoreCase: false,
+    };
+  }
+
   #getCompletionsAtPosition(fileName: string, position: number): ts.CompletionInfo | undefined {
     const completions = this.#languageService.getCompletionsAtPosition(
       fileName,
       position,
-      {
-        quotePreference: this.#formatOptions?.quotePreference,
-        allowRenameOfImportPath: true,
-        importModuleSpecifierEnding: "js",
-        importModuleSpecifierPreference: "shortest",
-        includeCompletionsForModuleExports: true,
-        includeCompletionsForImportStatements: true,
-        includePackageJsonAutoImports: "off",
-        organizeImportsIgnoreCase: false,
-      },
+      this.#completionPreferences(),
     );
     // filter repeated auto-import suggestions from a types module
     if (completions) {
       const autoImports = new Set<string>();
+      const names = this.#autoImportNames(fileName);
       completions.entries = completions.entries.filter((entry) => {
         const { data } = entry;
         if (!data || !data.fileName || !isDts(data.fileName)) {
           return true;
         }
         const { moduleSpecifier, exportName } = data;
-        if (moduleSpecifier && (moduleSpecifier in this.#importMap.imports || this.#typesMappings.has(moduleSpecifier))) {
-          autoImports.add(exportName + " " + moduleSpecifier);
-          return true;
-        }
-        const specifier = this.#getSpecifierFromDts(data.fileName);
+        const specifier = (moduleSpecifier && names.get(moduleSpecifier)) ?? names.get(data.fileName);
         if (specifier && !autoImports.has(exportName + " " + specifier)) {
           autoImports.add(exportName + " " + specifier);
           return true;
@@ -1078,6 +1079,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     position: number,
     entryName: string,
     data?: ts.CompletionEntryData,
+    source?: string,
   ): ts.CompletionEntryDetails | undefined {
     try {
       const detail = this.#languageService.getCompletionEntryDetails(
@@ -1088,23 +1090,22 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
           insertSpaceAfterOpeningAndBeforeClosingNonemptyBrackets: true,
           semicolons: ts.SemicolonPreference.Insert,
         },
-        undefined,
-        undefined,
+        source,
+        this.#completionPreferences(),
         data,
       );
-      // fix the url of auto import suggestions from a types module
+      const names = this.#autoImportNames(fileName);
       detail?.codeActions?.forEach((action) => {
         if (action.description.startsWith("Add import from ")) {
           const specifier = action.description.slice(17, -1);
-          const newSpecifier = this.#getSpecifierFromDts(isDts(specifier) ? specifier : specifier + ".d.ts");
-          if (newSpecifier) {
-            action.description = `Add type import from "${newSpecifier}"`;
+          const newSpecifier = names.get(specifier) ?? (data?.fileName && names.get(data.fileName));
+          if (newSpecifier && newSpecifier !== specifier) {
+            action.description = `Add import from "${newSpecifier}"`;
             action.changes.forEach((change) => {
               change.textChanges.forEach((textChange) => {
-                textChange.newText = textChange.newText.replace(
-                  specifier,
-                  newSpecifier,
-                );
+                for (const quote of ['"', "'"]) {
+                  textChange.newText = textChange.newText.replace(quote + specifier + quote, quote + newSpecifier + quote);
+                }
               });
             });
           }
@@ -1333,19 +1334,26 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     });
   }
 
-  #getSpecifierFromDts(filename: string): string | void {
-    for (const [specifier, dts] of this.#typesMappings) {
-      if (filename === dts) {
-        if (!this.#isBlankImportMap) {
-          for (const [key, value] of Object.entries(this.#importMap.imports)) {
-            if (value === specifier && key !== "@jsxRuntime") {
-              return key;
-            }
-          }
-        }
-        return specifier;
-      }
+  #autoImportNames(containingFile: string): Map<string, string> {
+    const names = new Map<string, string>();
+    for (const [url, declaration] of this.#typesMappings) {
+      names.set(declaration, url);
+      names.set(url, url);
     }
+    const keys = new Set(Object.keys(this.#importMap.imports));
+    for (const [scope, imports] of Object.entries(this.#importMap.scopes)) {
+      if (containingFile.startsWith(scope)) for (const key of Object.keys(imports)) keys.add(key);
+    }
+    for (const key of keys) {
+      if (key === "@jsxRuntime" || key.endsWith("/") || /^(?:[./]|\w+:)/.test(key)) continue;
+      const [url, mapped] = resolve(this.#importMap, key, containingFile);
+      if (!mapped) continue;
+      names.set(key, key);
+      names.set(url, key);
+      const dts = this.#typesMappings.get(url);
+      if (dts) names.set(dts, key);
+    }
+    return names;
   }
 
   #convertDiagnostic(document: TextDocument, diagnostic: ts.Diagnostic): lst.Diagnostic {

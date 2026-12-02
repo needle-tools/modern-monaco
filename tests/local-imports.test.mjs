@@ -29,6 +29,46 @@ const mirror = (uri, source = 'export const value = 1;') => ({
 });
 const options = { allowJs: true, noLib: true, strict: true, module: 'esnext', moduleResolution: 'bundler' };
 
+test('auto-imports use the bare package alias for a versioned CDN module', async () => {
+    const Worker = await bundled;
+    const url = 'https://esm.sh/@needle-tools/engine@6.0.0-canary.test';
+    const uri = 'file:///project/main.ts';
+    const code = 'export class Rotate extends Behav';
+    const models = [mirror(uri, code), mirror('file:///runtime.d.ts',
+        `declare module "${url}" { export class Behaviour {} }`)];
+    const worker = new Worker({getMirrorModels: () => models, host: {}}, {
+        fs: [], compilerOptions: options, types: {},
+        importMap: {$baseURL: 'file:///', imports: {'@needle-tools/engine': url}, scopes: {}},
+    });
+    const completion = await worker.doComplete(uri, {line: 0, character: code.length});
+    const suggestion = completion.items.find(item => item.label === 'Behaviour');
+    assert.ok(suggestion);
+    const detail = await worker.doResolveCompletionItem(suggestion);
+    assert.match(detail.additionalTextEdits[0].newText, /from ["']@needle-tools\/engine["']/);
+});
+
+test('completing a class imports it from the project package name', async () => {
+    const Worker = await bundled;
+    const main = 'file:///project/main.ts';
+    const specifier = '@needle-tools/engine';
+    const entry = 'file:///needle-package-types/engine/index.d.ts';
+    const code = 'export class Rotate extends Behav';
+    const models = [mirror(main, code), mirror(entry, 'export declare class Behaviour {}'),
+        mirror('file:///project/other.ts', 'import { Behaviour } from "@needle-tools/engine"; export { Behaviour as Other };')];
+    const worker = new Worker({getMirrorModels: () => models, host: {
+        readFile: async uri => models.find(model => model.uri.toString() === uri)?.getValue(),
+        refreshDiagnostics: async () => {},
+    }},
+        {fs: models.map(model => new URL(model.uri.toString()).pathname), compilerOptions: options,
+            types: {}, importMap: {$baseURL: 'file:///', imports: {[specifier]: entry}, scopes: {}}});
+    await worker.validateNeedleProject([models[2].uri.toString()], {[specifier]: entry}, 1000);
+    const completions = await worker.doComplete(main, {line: 0, character: code.length});
+    const suggestion = completions?.items.find(item => item.label === 'Behaviour');
+    assert.ok(suggestion, 'Behaviour auto-import');
+    const details = await worker.doResolveCompletionItem(suggestion);
+    assert.match(details.additionalTextEdits[0].newText, /from ["']@needle-tools\/engine["']/);
+});
+
 test('installed declarations resolve through workspace text without opening editor models', async () => {
     const Worker = await bundled;
     const main = 'file:///project/main.ts';
