@@ -90,6 +90,80 @@ test('installed declarations resolve through workspace text without opening edit
     assert.deepEqual(reads, [...files.keys()]);
 });
 
+test('API queries prefetch deep installed declaration graphs before type checking', async () => {
+    const Worker = await bundled;
+    const query = 'file:///query.ts';
+    const root = 'file:///needle-package-types/deep-api/';
+    const files = new Map(Array.from({length: 40}, (_, index) => [
+        root + `layer${index}.d.ts`,
+        index === 39 ? 'export declare class Probe { value: string; }' : `export { Probe } from "./layer${index + 1}.js";`,
+    ]));
+    const reads = [];
+    const worker = new Worker({getMirrorModels: () => [mirror(query, 'import * as api from "fixture";')], host: {
+        readFile: async uri => { reads.push(uri); return files.get(uri); },
+        openModel: async uri => { throw new Error('Unexpected editor model: ' + uri); },
+        refreshDiagnostics: async () => {},
+    }}, {fs: ['/query.ts', ...[...files.keys()].map(uri => new URL(uri).pathname)], compilerOptions: options,
+        types: {}, importMap: {$baseURL: 'file:///', imports: {}, scopes: {}}});
+    const result = await worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, {fixture: root + 'layer0.d.ts'});
+    assert.equal(result.status, 'resolved');
+    assert.equal(result.type, 'string');
+    assert.equal(reads.length, 40);
+});
+
+test('API queries prefetch deep remote declaration graphs through the normal CDN resolver', async () => {
+    const Worker = await bundled;
+    const query = 'file:///remote-query.ts';
+    const root = 'https://types.test/deep-api/';
+    const files = new Map(Array.from({length: 40}, (_, index) => [
+        root + `layer${index}.d.ts`,
+        index === 39 ? 'export declare class Probe { value: string; }' : `export { Probe } from "./layer${index + 1}.d.ts";`,
+    ]));
+    const originalFetch = globalThis.fetch;
+    const reads = [];
+    globalThis.fetch = async input => {
+        const url = String(input);
+        reads.push(url);
+        const source = files.get(url);
+        assert.notEqual(source, undefined, 'Unexpected CDN request: ' + url);
+        const response = new Response(source, {headers: {'content-type': 'application/typescript'}});
+        Object.defineProperty(response, 'url', {value: url});
+        return response;
+    };
+    try {
+        const worker = new Worker({getMirrorModels: () => [mirror(query, 'import * as api from "fixture";')], host: {
+            refreshDiagnostics: async () => {},
+        }}, {compilerOptions: options, types: {}, importMap: {$baseURL: 'file:///', imports: {}, scopes: {}}});
+        const result = await worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, {fixture: root + 'layer0.d.ts'});
+        assert.equal(result.status, 'resolved');
+        assert.equal(result.type, 'string');
+        assert.equal(reads.length, 40);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test('warm API queries do not invalidate the installed declaration program', async () => {
+    const Worker = await bundled;
+    const query = 'file:///warm-api-query.ts';
+    const root = 'file:///needle-package-types/warm-api/';
+    const files = new Map([
+        [root + 'first.d.ts', 'export declare class Probe { value: string; }'],
+        [root + 'second.d.ts', 'export declare class Probe { value: number; }'],
+    ]);
+    const worker = new Worker({getMirrorModels: () => [mirror(query, 'import * as api from "fixture";')], host: {
+        readFile: async uri => files.get(uri), refreshDiagnostics: async () => {},
+    }}, {fs: ['/warm-api-query.ts', ...[...files.keys()].map(uri => new URL(uri).pathname)], compilerOptions: options,
+        types: {}, importMap: {$baseURL: 'file:///', imports: {}, scopes: {}}});
+    const first = {fixture: root + 'first.d.ts'};
+    const second = {fixture: root + 'second.d.ts'};
+    assert.equal((await worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, first)).type, 'string');
+    assert.equal((await worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, second)).type, 'number');
+    const version = worker.getScriptVersion(root + 'first.d.ts');
+    assert.equal((await worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, first)).type, 'string');
+    assert.equal(worker.getScriptVersion(root + 'first.d.ts'), version);
+});
+
 const hostSetup = build({
     entryPoints: [fileURLToPath(new URL(`../${artifact}/lsp/typescript/setup.${extension}`, import.meta.url))],
     bundle: true, write: false, platform: 'node', format: 'cjs',

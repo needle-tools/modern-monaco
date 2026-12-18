@@ -75,6 +75,9 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
   #projectValidationQueue: Promise<unknown> = Promise.resolve();
   #fetchPromises = new Map<string, Promise<void>>();
   #apiQueryScopes = new Map<string, Record<string, string>>();
+  #apiQueryVersions = new Map<string, number>();
+  #nextApiQueryVersion = 0;
+  #apiDeclarationImports = new Map<string, string[]>();
   #httpDocumentCache = new Map<string, TextDocument>();
 
   constructor(ctx: monacoNS.worker.IWorkerContext<Host>, createData: CreateData) {
@@ -193,7 +196,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     const model = this.getModel(fileName);
     if (model) {
       // change on import map will affect all models
-      return this.#importMapVersion + "." + model.version;
+      return this.#importMapVersion + "." + model.version + "." + (this.#apiQueryVersions.get(fileName) ?? 0);
     }
     // unknown file
     return "0";
@@ -243,6 +246,10 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     _containingSourceFile: ts.SourceFile,
     _reusedNames: readonly ts.StringLiteralLike[] | undefined,
   ): readonly ts.ResolvedModuleWithFailedLookupLocations[] {
+    return this.#resolveModuleLiterals(moduleLiterals, containingFile);
+  }
+
+  #resolveModuleLiterals(moduleLiterals: readonly ts.StringLiteralLike[], containingFile: string): readonly ts.ResolvedModuleWithFailedLookupLocations[] {
     this.#redirectedImports = this.#redirectedImports.filter(([modelUrl]) => modelUrl !== containingFile);
     return moduleLiterals.map((literal): ts.ResolvedModuleWithFailedLookupLocations["resolvedModule"] => {
       let specifier = literal.text;
@@ -596,13 +603,74 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     return resolveNeedlePropertyTypeInfo(ts, this.#languageService, uri, document.offsetAt(position), metadata);
   }
 
+  /** Discover declaration dependencies before repeatedly rebuilding a partial program. */
+  #apiPrefetchLiterals(filename: string, names: string[]) {
+    return names.map(name => ts.factory.createStringLiteral(name)).filter(literal => {
+      const [specifier, mapped] = resolve(this.#importMap, literal.text, filename);
+      if (!mapped && !isRelativePath(specifier) && !isHttpUrl(specifier)) return false;
+      try {
+        const url = new URL(specifier, pathToUrl(filename));
+        return url.protocol === "file:" && url.pathname.startsWith("/needle-package-types/")
+          || url.protocol === "https:" || url.protocol === "http:";
+      } catch {
+        // Let the ordinary module resolver handle invalid specifiers.
+        return false;
+      }
+    });
+  }
+
+  #prefetchApiDeclarations(uri: string, text: string): Promise<void> | undefined {
+    const names = ts.preProcessFile(text, true, true).importedFiles.map(file => file.fileName);
+    if (!this.#apiPrefetchLiterals(uri, names).length) return;
+    return this.#loadApiDeclarationGraph(uri, text);
+  }
+
+  async #loadApiDeclarationGraph(uri: string, text: string) {
+    const visited = new Set<string>();
+    let frontier = new Map([[uri, text]]);
+    const declarationText = (path: string) => this.#packageDeclarations.get(path) ?? this.#httpLibs.get(path) ?? this.#httpTsModules.get(path);
+    while (frontier.size && this.#getTextDocument(uri)) {
+      const next = new Map<string, string>();
+      const alreadyPending = new Set([...this.#openPromises.keys(), ...this.#fetchPromises.keys()]);
+      for (const [filename, content] of frontier) {
+        if (visited.has(filename)) continue;
+        visited.add(filename);
+        let names = filename === uri ? undefined : this.#apiDeclarationImports.get(filename);
+        if (!names) {
+          names = ts.preProcessFile(content, true, true).importedFiles.map(file => file.fileName);
+          if (filename !== uri) this.#apiDeclarationImports.set(filename, names);
+        }
+        const literals = this.#apiPrefetchLiterals(filename, names);
+        if (!literals.length) continue;
+        const resolutions = this.#resolveModuleLiterals(literals, filename);
+        for (const { resolvedModule } of resolutions) {
+          const path = resolvedModule?.resolvedFileName;
+          const declaration = path && declarationText(path);
+          if (path && declaration !== undefined && !visited.has(path)) next.set(path, declaration);
+        }
+      }
+      const pending = [...this.#openPromises, ...this.#fetchPromises].filter(([path]) => !alreadyPending.has(path));
+      await Promise.all(pending.map(([, promise]) => promise));
+      for (const [path] of pending) {
+        const declarationPath = this.#typesMappings.get(path) ?? path;
+        const declaration = declarationText(declarationPath);
+        if (declaration !== undefined && !visited.has(declarationPath)) next.set(declarationPath, declaration);
+      }
+      frontier = next;
+    }
+  }
+
   async queryNeedleApiSymbols(uri: string, options: { symbol?: string; limit?: number; filter?: string; offset?: number; tag?: string } = {}, imports: Record<string, string> = {}) {
-    if (!this.#getTextDocument(uri)) throw new Error('API query document is not synchronized.');
+    const document = this.#getTextDocument(uri);
+    if (!document) throw new Error('API query document is not synchronized.');
     this.#apiQueryScopes.set(uri, imports);
+    this.#apiQueryVersions.set(uri, ++this.#nextApiQueryVersion);
     this.#importMap = { ...this.#importMap, scopes: { ...this.#importMap.scopes, [uri]: imports } };
-    this.#importMapVersion++;
     this.#isBlankImportMap = isBlankImportMap(this.#importMap);
     try {
+      const prefetch = this.#prefetchApiDeclarations(uri, document.getText());
+      if (prefetch) await prefetch;
+      if (!this.#getTextDocument(uri)) throw new Error('API query document was closed.');
       // Resolution schedules remote declarations. Drain successive import layers before querying.
       for (let attempt = 0; attempt < 16; attempt++) {
         this.#languageService.getSemanticDiagnostics(uri);
@@ -614,10 +682,10 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
       throw new Error('API declaration resolution did not settle after 16 import layers.');
     } finally {
       this.#apiQueryScopes.delete(uri);
+      this.#apiQueryVersions.delete(uri);
       const scopes = { ...this.#importMap.scopes };
       delete scopes[uri];
       this.#importMap = { ...this.#importMap, scopes };
-      this.#importMapVersion++;
       this.#isBlankImportMap = isBlankImportMap(this.#importMap);
     }
   }
@@ -1308,29 +1376,26 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
 
   #markHttpLib(url: string, dtsContent: string): void {
     this.#httpLibs.set(url, dtsContent);
-    setTimeout(() => {
-      // resolve types reference directives
-      // e.g. `/// <reference types="./common.d.ts" />`
-      const referencedFiles = this.#languageService.getProgram()?.getSourceFile(url)?.referencedFiles ?? [];
-      referencedFiles.forEach((ref) => {
-        const refUrl = new URL(ref.fileName, url).href;
-        if (isDts(refUrl) && !this.#fetchPromises.has(refUrl) && !this.#httpLibs.has(refUrl) && !this.#badImports.has(refUrl)) {
-          this.#fetchPromises.set(
-            refUrl,
-            cache.fetch(refUrl).then(async res => {
-              if (res.ok) {
-                this.#httpLibs.set(refUrl, await res.text());
-              } else {
-                this.#badImports.add(refUrl);
-              }
-            }).catch(err => {
-              console.error(`Failed to fetch types: ${refUrl}`, err);
-            }).finally(() => {
-              this.#fetchPromises.delete(refUrl);
-            }),
-          );
-        }
-      });
+    // Resolve declaration references directly from the downloaded text.
+    const referencedFiles = ts.preProcessFile(dtsContent, true, true).referencedFiles;
+    referencedFiles.forEach((ref) => {
+      const refUrl = new URL(ref.fileName, url).href;
+      if (isDts(refUrl) && !this.#fetchPromises.has(refUrl) && !this.#httpLibs.has(refUrl) && !this.#badImports.has(refUrl)) {
+        this.#fetchPromises.set(
+          refUrl,
+          cache.fetch(refUrl).then(async res => {
+            if (res.ok) {
+              this.#httpLibs.set(refUrl, await res.text());
+            } else {
+              this.#badImports.add(refUrl);
+            }
+          }).catch(err => {
+            console.error(`Failed to fetch types: ${refUrl}`, err);
+          }).finally(() => {
+            this.#fetchPromises.delete(refUrl);
+          }),
+        );
+      }
     });
   }
 
