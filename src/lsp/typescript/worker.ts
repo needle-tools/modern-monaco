@@ -76,6 +76,9 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
   #fetchPromises = new Map<string, Promise<void>>();
   #apiQueryScopes = new Map<string, Record<string, string>>();
   #apiQueryVersions = new Map<string, number>();
+  #apiQueryControllers = new Map<string, AbortController>();
+  #apiQueryRoot?: string;
+  #apiQueryPending?: Map<string, Promise<void>>;
   #nextApiQueryVersion = 0;
   #apiDeclarationImports = new Map<string, string[]>();
   #httpDocumentCache = new Map<string, TextDocument>();
@@ -151,6 +154,8 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
   }
 
   getScriptFileNames(): string[] {
+    // API queries need the selected package and its dependencies, not the editor's open documents.
+    if (this.#apiQueryRoot) return [this.#apiQueryRoot, ...Object.keys(this.#types), ...Object.keys(libs)];
     const models = this.getMirrorModels();
     const types = Object.keys(this.#types);
     const libNames = Object.keys(libs);
@@ -249,7 +254,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     return this.#resolveModuleLiterals(moduleLiterals, containingFile);
   }
 
-  #resolveModuleLiterals(moduleLiterals: readonly ts.StringLiteralLike[], containingFile: string): readonly ts.ResolvedModuleWithFailedLookupLocations[] {
+  #resolveModuleLiterals(moduleLiterals: readonly ts.StringLiteralLike[], containingFile: string, pending = this.#apiQueryPending): readonly ts.ResolvedModuleWithFailedLookupLocations[] {
     this.#redirectedImports = this.#redirectedImports.filter(([modelUrl]) => modelUrl !== containingFile);
     return moduleLiterals.map((literal): ts.ResolvedModuleWithFailedLookupLocations["resolvedModule"] => {
       let specifier = literal.text;
@@ -261,7 +266,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
           specifier = url;
         }
       }
-      if (!importMapResolved && !isHttpUrl(specifier) && !isRelativePath(specifier)) {
+      if (!importMapResolved && !specifier.startsWith('file:///') && !isHttpUrl(specifier) && !isRelativePath(specifier)) {
         return undefined;
       }
       let moduleUrl: URL;
@@ -291,10 +296,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
         const local = ts.resolveModuleName(moduleUrl.pathname, containingFile, this.#compilerOptions, {
           fileExists: (path) => {
             const uri = new URL(path, moduleUrl).href;
-            const directory = new URL(".", uri).href;
-            return this.fileExists(uri) || this.readDir(directory).some(([name, type]) =>
-              type === 1 && new URL(name, directory).href === uri
-            );
+            return this.fileExists(uri) || this.hasWorkspaceFile(uri);
           },
           readFile: (path) => this.readFile(new URL(path, moduleUrl).href),
         }).resolvedModule;
@@ -318,6 +320,8 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
               this.host.refreshDiagnostics(containingFile);
             }));
           }
+          const request = this.#openPromises.get(moduleHref);
+          if (request) pending?.set(moduleHref, request);
           return undefined;
         }
         for (const model of this.getMirrorModels()) {
@@ -345,6 +349,8 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
             }),
           );
         }
+        const request = this.#openPromises.get(moduleHref);
+        if (request) pending?.set(moduleHref, request);
       } else {
         const moduleHref = moduleUrl.href;
         if (this.#badImports.has(moduleHref) || this.#unknownImports.has(moduleHref)) {
@@ -435,6 +441,8 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
             }),
           );
         }
+        const request = this.#fetchPromises.get(moduleHref);
+        if (request) pending?.set(moduleHref, request);
       }
       // resolving modules...
       return { resolvedFileName: specifier, extension: ".js" };
@@ -607,7 +615,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
   #apiPrefetchLiterals(filename: string, names: string[]) {
     return names.map(name => ts.factory.createStringLiteral(name)).filter(literal => {
       const [specifier, mapped] = resolve(this.#importMap, literal.text, filename);
-      if (!mapped && !isRelativePath(specifier) && !isHttpUrl(specifier)) return false;
+      if (!mapped && !specifier.startsWith('file:///') && !isRelativePath(specifier) && !isHttpUrl(specifier)) return false;
       try {
         const url = new URL(specifier, pathToUrl(filename));
         return url.protocol === "file:" && url.pathname.startsWith("/needle-package-types/")
@@ -619,38 +627,39 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     });
   }
 
-  #prefetchApiDeclarations(uri: string, text: string): Promise<void> | undefined {
+  #prefetchApiDeclarations(uri: string, text: string, wait: (pending: Iterable<Promise<void>>) => Promise<unknown>): Promise<void> | undefined {
     const names = ts.preProcessFile(text, true, true).importedFiles.map(file => file.fileName);
     if (!this.#apiPrefetchLiterals(uri, names).length) return;
-    return this.#loadApiDeclarationGraph(uri, text);
+    return this.#loadApiDeclarationGraph(uri, text, wait);
   }
 
-  async #loadApiDeclarationGraph(uri: string, text: string) {
+  async #loadApiDeclarationGraph(uri: string, text: string, wait: (pending: Iterable<Promise<void>>) => Promise<unknown>) {
     const visited = new Set<string>();
     let frontier = new Map([[uri, text]]);
     const declarationText = (path: string) => this.#packageDeclarations.get(path) ?? this.#httpLibs.get(path) ?? this.#httpTsModules.get(path);
     while (frontier.size && this.#getTextDocument(uri)) {
       const next = new Map<string, string>();
-      const alreadyPending = new Set([...this.#openPromises.keys(), ...this.#fetchPromises.keys()]);
+      const pending = new Map<string, Promise<void>>();
       for (const [filename, content] of frontier) {
         if (visited.has(filename)) continue;
         visited.add(filename);
         let names = filename === uri ? undefined : this.#apiDeclarationImports.get(filename);
         if (!names) {
-          names = ts.preProcessFile(content, true, true).importedFiles.map(file => file.fileName);
+          const parsed = ts.preProcessFile(content, true, true);
+          names = parsed.importedFiles.map(file => file.fileName);
+          names.push(...parsed.referencedFiles.map(file => new URL(file.fileName, filename).href));
           if (filename !== uri) this.#apiDeclarationImports.set(filename, names);
         }
         const literals = this.#apiPrefetchLiterals(filename, names);
         if (!literals.length) continue;
-        const resolutions = this.#resolveModuleLiterals(literals, filename);
+        const resolutions = this.#resolveModuleLiterals(literals, filename, pending);
         for (const { resolvedModule } of resolutions) {
           const path = resolvedModule?.resolvedFileName;
           const declaration = path && declarationText(path);
           if (path && declaration !== undefined && !visited.has(path)) next.set(path, declaration);
         }
       }
-      const pending = [...this.#openPromises, ...this.#fetchPromises].filter(([path]) => !alreadyPending.has(path));
-      await Promise.all(pending.map(([, promise]) => promise));
+      await wait(pending.values());
       for (const [path] of pending) {
         const declarationPath = this.#typesMappings.get(path) ?? path;
         const declaration = declarationText(declarationPath);
@@ -660,27 +669,55 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     }
   }
 
+  cancelNeedleApiQuery(uri: string) {
+    this.#apiQueryControllers.get(uri)?.abort(new Error('API query canceled.'));
+  }
+
+  override async releaseDocument(uri: string): Promise<void> {
+    this.cancelNeedleApiQuery(uri);
+    await super.releaseDocument(uri);
+  }
+
   async queryNeedleApiSymbols(uri: string, options: { symbol?: string; limit?: number; filter?: string; offset?: number; tag?: string } = {}, imports: Record<string, string> = {}) {
     const document = this.#getTextDocument(uri);
     if (!document) throw new Error('API query document is not synchronized.');
+    if (this.#apiQueryControllers.has(uri)) throw new Error('API query already active for this model.');
+    const controller = new AbortController();
+    const canceled = new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {once: true}));
+    const wait = (pending: Iterable<Promise<void>>) => Promise.race([Promise.all(pending), canceled]);
+    const timeout = setTimeout(() => controller.abort(new Error('TypeScript API query timed out while resolving declarations.')), 30_000);
+    this.#apiQueryControllers.set(uri, controller);
     this.#apiQueryScopes.set(uri, imports);
     this.#apiQueryVersions.set(uri, ++this.#nextApiQueryVersion);
     this.#importMap = { ...this.#importMap, scopes: { ...this.#importMap.scopes, [uri]: imports } };
     this.#isBlankImportMap = isBlankImportMap(this.#importMap);
     try {
-      const prefetch = this.#prefetchApiDeclarations(uri, document.getText());
+      const prefetch = this.#prefetchApiDeclarations(uri, document.getText(), wait);
       if (prefetch) await prefetch;
       if (!this.#getTextDocument(uri)) throw new Error('API query document was closed.');
-      // Resolution schedules remote declarations. Drain successive import layers before querying.
+      // Only synchronous language-service work changes the roots; other queries and diagnostics retain their own scopes.
       for (let attempt = 0; attempt < 16; attempt++) {
-        this.#languageService.getSemanticDiagnostics(uri);
-        if (this.#fetchPromises.size === 0 && this.#openPromises.size === 0) {
-          return queryApiSymbols(ts, this.#languageService, uri, options);
+        controller.signal.throwIfAborted();
+        if (!this.#getTextDocument(uri)) throw new Error('API query document was closed.');
+        const pending = new Map<string, Promise<void>>();
+        this.#apiQueryRoot = uri;
+        this.#apiQueryPending = pending;
+        try {
+          this.#languageService.getProgram();
+          if (!pending.size) {
+            const result = queryApiSymbols(ts, this.#languageService, uri, options);
+            if (!pending.size) return result;
+          }
+        } finally {
+          this.#apiQueryRoot = undefined;
+          this.#apiQueryPending = undefined;
         }
-        await Promise.all([...this.#fetchPromises.values(), ...this.#openPromises.values()]);
+        await wait(pending.values());
       }
       throw new Error('API declaration resolution did not settle after 16 import layers.');
     } finally {
+      clearTimeout(timeout);
+      this.#apiQueryControllers.delete(uri);
       this.#apiQueryScopes.delete(uri);
       this.#apiQueryVersions.delete(uri);
       const scopes = { ...this.#importMap.scopes };

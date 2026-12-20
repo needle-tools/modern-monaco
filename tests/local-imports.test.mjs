@@ -29,6 +29,100 @@ const mirror = (uri, source = 'export const value = 1;') => ({
 });
 const options = { allowJs: true, noLib: true, strict: true, module: 'esnext', moduleResolution: 'bundler' };
 
+test('an API query does not load declarations belonging to unrelated open project models', async () => {
+    const Worker = await bundled;
+    const query = 'file:///__needle_api_query_1.ts';
+    const root = 'file:///needle-package-types/isolated-api/';
+    const target = root + 'target.d.ts';
+    const unrelated = root + 'unrelated.d.ts';
+    const models = [mirror(query, 'import * as api from "fixture";'),
+        mirror('file:///project/main.ts', 'import { Other } from "other"; export const value: Other = {};')];
+    const reads = [];
+    let signalUnrelatedRead;
+    const unrelatedRead = new Promise(resolve => { signalUnrelatedRead = resolve; });
+    let releaseUnrelated;
+    const pendingUnrelated = new Promise(resolve => { releaseUnrelated = resolve; });
+    const worker = new Worker({getMirrorModels: () => models, host: {
+        readFile: async uri => {
+            reads.push(uri);
+            if (uri === target) return 'export declare class Probe { value: number; }';
+            if (uri === unrelated) {
+                signalUnrelatedRead('unrelated read');
+                await pendingUnrelated;
+                return 'export interface Other {}';
+            }
+        },
+        refreshDiagnostics: async () => {},
+    }}, {fs: [new URL(target).pathname, new URL(unrelated).pathname], compilerOptions: options,
+        types: {}, importMap: {$baseURL: 'file:///', imports: {other: unrelated}, scopes: {}}});
+    const result = worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, {fixture: target});
+    try {
+        assert.equal(await Promise.race([result.then(() => 'resolved'), unrelatedRead]), 'resolved');
+        assert.equal((await result).type, 'number');
+        assert.deepEqual(reads, [target]);
+    } finally {
+        releaseUnrelated();
+        await result;
+    }
+});
+
+test('canceling an API query releases its scope without waiting for its declaration read', async () => {
+    const Worker = await bundled;
+    const root = 'file:///needle-package-types/cancel-api/';
+    const blocked = root + 'blocked.d.ts';
+    const ready = root + 'ready.d.ts';
+    const first = 'file:///api-canceled.ts', second = 'file:///api-ready.ts';
+    const models = [first, second].map(uri => mirror(uri, 'import * as api from "fixture";'));
+    let started, release;
+    const reading = new Promise(resolve => { started = resolve; });
+    const pending = new Promise(resolve => { release = resolve; });
+    const worker = new Worker({getMirrorModels: () => models, host: {
+        readFile: async uri => {
+            if (uri === blocked) { started(); await pending; }
+            return 'export declare class Probe { value: number; }';
+        }, refreshDiagnostics: async () => {},
+    }}, {fs: [new URL(blocked).pathname, new URL(ready).pathname], compilerOptions: options,
+        types: {}, importMap: {$baseURL: 'file:///', imports: {}, scopes: {}}});
+    const canceled = worker.queryNeedleApiSymbols(first, {symbol: 'Probe.value'}, {fixture: blocked});
+    const rejection = assert.rejects(canceled, /canceled/i);
+    try {
+        await reading;
+        worker.cancelNeedleApiQuery(first);
+        await rejection;
+        assert.equal((await worker.queryNeedleApiSymbols(second, {symbol: 'Probe.value'}, {fixture: ready})).type, 'number');
+        assert.equal((await worker.doValidation(first)).some(diagnostic => diagnostic.code === 2307), true);
+    } finally { release(); }
+});
+
+test('concurrent API queries share a pending dependency and complete independent queries', async () => {
+    const Worker = await bundled;
+    const root = 'file:///needle-package-types/concurrent-api/';
+    const shared = root + 'shared.d.ts', independent = root + 'independent.d.ts';
+    const uris = ['file:///api-first.ts', 'file:///api-second.ts', 'file:///api-independent.ts'];
+    const models = uris.map(uri => mirror(uri, 'import * as api from "fixture";'));
+    const reads = [];
+    let started, release;
+    const reading = new Promise(resolve => { started = resolve; });
+    const pending = new Promise(resolve => { release = resolve; });
+    const worker = new Worker({getMirrorModels: () => models, host: {
+        readFile: async uri => {
+            reads.push(uri);
+            if (uri === shared) { started(); await pending; }
+            return `export declare class Probe { value: ${uri === shared ? 'string' : 'number'}; }`;
+        }, refreshDiagnostics: async () => {},
+    }}, {fs: [new URL(shared).pathname, new URL(independent).pathname], compilerOptions: options,
+        types: {}, importMap: {$baseURL: 'file:///', imports: {}, scopes: {}}});
+    const query = (uri, fixture) => worker.queryNeedleApiSymbols(uri, {symbol: 'Probe.value'}, {fixture});
+    const first = query(uris[0], shared);
+    await reading;
+    const second = query(uris[1], shared);
+    try {
+        assert.equal((await query(uris[2], independent)).type, 'number');
+    } finally { release(); }
+    assert.deepEqual((await Promise.all([first, second])).map(result => result.type), ['string', 'string']);
+    assert.equal(reads.filter(uri => uri === shared).length, 1);
+});
+
 test('auto-imports use the bare package alias for a versioned CDN module', async () => {
     const Worker = await bundled;
     const url = 'https://esm.sh/@needle-tools/engine@6.0.0-canary.test';
@@ -109,6 +203,21 @@ test('API queries prefetch deep installed declaration graphs before type checkin
     assert.equal(result.status, 'resolved');
     assert.equal(result.type, 'string');
     assert.equal(reads.length, 40);
+});
+
+test('isolated API queries retain declaration reference files', async () => {
+    const Worker = await bundled;
+    const query = 'file:///reference-api.ts';
+    const root = 'file:///needle-package-types/reference-api/';
+    const files = new Map([
+        [root + 'index.d.ts', '/// <reference path="./globals.d.ts" />\nexport declare class Probe { value: ReferenceValue; }'],
+        [root + 'globals.d.ts', 'type ReferenceValue = number;'],
+    ]);
+    const worker = new Worker({getMirrorModels: () => [mirror(query, 'import * as api from "fixture";')], host: {
+        readFile: async uri => files.get(uri), refreshDiagnostics: async () => {},
+    }}, {fs: [...files.keys()].map(uri => new URL(uri).pathname), compilerOptions: options,
+        types: {}, importMap: {$baseURL: 'file:///', imports: {}, scopes: {}}});
+    assert.equal((await worker.queryNeedleApiSymbols(query, {symbol: 'Probe.value'}, {fixture: root + 'index.d.ts'})).type, 'number');
 });
 
 test('API queries prefetch deep remote declaration graphs through the normal CDN resolver', async () => {

@@ -39,6 +39,10 @@ export class WorkerBase<Host = undefined, LanguageDocument = undefined> {
     return !!this.#fs;
   }
 
+  protected hasWorkspaceFile(uri: string): boolean {
+    return this.#fs?.get(uri) === 1;
+  }
+
   get host() {
     return this.#ctx.host;
   }

@@ -21,6 +21,11 @@ query has its own import-map scope; configuration refreshes retain active query
 scopes, which are removed after completion. The editor supplies project-selected
 declarations rather than a separate AI type resolver. Maintained tests cover
 aliases, inherited members, type-only contexts and asynchronous declaration loads.
+During synchronous query work, the program roots are the query model and registered
+global types/libraries. Unrelated open models and cached HTTP modules remain available
+to the normal editor program. Only dependency loads requested by the query are
+awaited; explicit cancellation, model disposal, and the worker's 30-second deadline
+release its scope without canceling shared declaration reads.
 
 `validateNeedleProject` drains asynchronous declaration imports without a fixed
 layer count. Its default 60-second loading deadline reports unresolved request
@@ -28,7 +33,7 @@ URLs and releases the validation scope/queue on failure. Settled-promise loops
 also check elapsed time, so microtasks cannot bypass the deadline. Fetches already
 in flight remain shared cache work; validation does not continue in the background
 after its deadline. The optional third argument can shorten the deadline for
-internal callers/tests. API queries retain their separate resolution policy.
+internal callers/tests.
 
 For standalone development, run `npm ci` using this fork's package-lock.json.
 In the editor workspace, install through the editor's root npm lockfile. npm's `prepare`
